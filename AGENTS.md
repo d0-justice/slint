@@ -127,8 +127,102 @@ Rust (`rs/slint/`, `rs/macros/` for `slint!`, `rs/build/`), C++ (`cpp/`, CMake),
 
 ## Version Control (Git)
 
-- The default git branch is `master`.
-- Prefer linear history — rebase or squash on merge.
+This repository is a custom Slint fork for Easy-Agent. Keep official Slint history and local enhancements separated by branch prefix.
+
+### Branch Names
+
+- `official/*` is reserved for official Slint baselines. Do not hand-edit code on these branches.
+- `custom/*` is reserved for Easy-Agent custom work, including ConsoleView, renderer, IME, and future local enhancements.
+- The default branch is `custom/master`.
+- `master` is intentionally not used in this fork to avoid ambiguity with upstream's moving default branch.
+
+Current baseline branches:
+
+- `official/v1.16.1` points to upstream Slint `v1.16.1`.
+
+Current custom branches:
+
+- `custom/master` is the main Easy-Agent custom Slint branch.
+- `custom/baseline-v1.16.1-custom-v0.1-consoleview` preserves the versioned ConsoleView integration line. The name records the official baseline, custom patch version, and feature area.
+
+### Remotes
+
+- `upstream` should point to the official Slint repository: `https://github.com/slint-ui/slint.git`.
+- `origin` should point to the Easy-Agent fork: `https://github.com/d0-justice/slint.git`.
+
+### Official Baseline Updates
+
+When upstream publishes a new official tag such as `v1.16.2` or `v1.16.3`, fetch it and create an `official/*` branch from the tag:
+
+```sh
+git fetch upstream --tags
+git branch official/v1.16.2 v1.16.2
+git push origin official/v1.16.2
+```
+
+Never apply Easy-Agent changes directly to `official/*` branches.
+
+### Custom Development
+
+Create new features or version lines under `custom/*`:
+
+```sh
+git checkout custom/master
+git checkout -b custom/my-feature
+```
+
+Prefer versioned custom branch names that include the official baseline and custom patch version:
+
+```text
+custom/baseline-v1.16.1-custom-v0.1-consoleview
+custom/baseline-v1.16.3-custom-v0.2-consoleview
+```
+
+Use this format:
+
+```text
+custom/baseline-<official-version>-custom-<custom-version>-<feature-area>
+```
+
+Keep Easy-Agent-specific changes on `custom/*` branches only.
+
+### Upgrading Custom Branches
+
+Use `rebase` to move Easy-Agent custom commits onto a newer official baseline:
+
+```sh
+git checkout custom/master
+git rebase v1.16.3
+git push --force-with-lease origin custom/master
+```
+
+For safer upgrades, do the rebase on a temporary upgrade branch first:
+
+```sh
+git checkout custom/master
+git checkout -b custom/upgrade-v1.16.3
+git rebase v1.16.3
+```
+
+Run the relevant build and test checks before moving `custom/master` to the upgraded result.
+
+### Rebase Conflicts
+
+`git rebase` does not silently overwrite official code or custom code. If upstream changed the same area as Easy-Agent, Git stops with conflicts. Resolve each conflict manually, then continue:
+
+```sh
+git status
+git add <resolved-files>
+git rebase --continue
+```
+
+Abort and return to the pre-rebase state if the upgrade is not ready:
+
+```sh
+git rebase --abort
+```
+
+Prefer linear history for this fork. Use `--force-with-lease`, not plain `--force`, after rebasing a pushed `custom/*` branch.
 
 ## Code Style
 
