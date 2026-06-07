@@ -23,7 +23,10 @@ use crate::item_rendering::{
 use crate::item_tree::{ItemTreeRc, ItemTreeWeak, ItemVisitorResult};
 #[cfg(feature = "path")]
 use crate::items::Path;
-use crate::items::{BoxShadow, Clip, ItemRc, ItemRef, Layer, Opacity, RenderingResult, TextInput};
+use crate::items::{
+    BoxShadow, Clip, ConsoleView, CustomGpuItem, ItemRc, ItemRef, Layer, Opacity, RenderingResult,
+    TextInput,
+};
 use crate::lengths::{
     ItemTransform, LogicalBorderRadius, LogicalLength, LogicalPoint, LogicalPx, LogicalRect,
     LogicalSize, LogicalVector,
@@ -671,6 +674,8 @@ impl<T: ItemRenderer + ItemRendererFeatures> ItemRenderer for PartialRenderer<'_
     #[cfg(feature = "path")]
     forward_rendering_call!(fn draw_path(Path));
     forward_rendering_call!(fn draw_box_shadow(BoxShadow));
+    forward_rendering_call2!(fn draw_custom_gpu_item(CustomGpuItem));
+    forward_rendering_call2!(fn draw_console_view(ConsoleView));
 
     forward_rendering_call!(fn visit_clip(Clip) -> RenderingResult);
     forward_rendering_call!(fn visit_opacity(Opacity) -> RenderingResult);

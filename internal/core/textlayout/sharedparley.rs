@@ -5,6 +5,7 @@ pub use parley;
 pub use parley::fontique;
 
 use alloc::vec::Vec;
+use alloc::string::{String, ToString};
 use core::ops::Range;
 use core::pin::Pin;
 use euclid::num::Zero;
@@ -167,6 +168,7 @@ struct LayoutWithoutLineBreaksBuilder {
     stroke: Option<TextStrokeStyle>,
     scale_factor: ScaleFactor,
     pixel_size: LogicalLength,
+    line_height: Option<LogicalLength>,
 }
 
 impl LayoutWithoutLineBreaksBuilder {
@@ -181,7 +183,12 @@ impl LayoutWithoutLineBreaksBuilder {
             .and_then(|font_request| font_request.pixel_size)
             .unwrap_or(DEFAULT_FONT_SIZE);
 
-        Self { font_request, text_wrap, stroke, scale_factor, pixel_size }
+        Self { font_request, text_wrap, stroke, scale_factor, pixel_size, line_height: None }
+    }
+
+    fn with_line_height(mut self, line_height: LogicalLength) -> Self {
+        self.line_height = Some(line_height);
+        self
     }
 
     fn ranged_builder<'a>(
@@ -233,6 +240,11 @@ impl LayoutWithoutLineBreaksBuilder {
             }));
         }
         builder.push_default(parley::StyleProperty::FontSize(self.pixel_size.get()));
+        if let Some(line_height) = self.line_height {
+            builder.push_default(parley::StyleProperty::LineHeight(parley::LineHeight::Absolute(
+                line_height.get(),
+            )));
+        }
         builder.push_default(parley::StyleProperty::WordBreak(match self.text_wrap {
             TextWrap::NoWrap => parley::style::WordBreak::KeepAll,
             TextWrap::WordWrap => parley::style::WordBreak::Normal,
@@ -527,11 +539,13 @@ fn shape_paragraphs(
     item_rc: Option<&crate::item_tree::ItemRc>,
     scale_factor: ScaleFactor,
     font_context: &mut parley::FontContext,
+    explicit_font_request: Option<FontRequest>,
 ) -> Vec<TextParagraph> {
     let (stroke_brush, _, stroke_style) = text.stroke();
     let has_stroke = !stroke_brush.is_transparent();
+    let font_request = explicit_font_request.or_else(|| item_rc.map(|irc| text.font_request(irc)));
     let builder = LayoutWithoutLineBreaksBuilder::new(
-        item_rc.map(|irc| text.font_request(irc)),
+        font_request,
         text.wrap(),
         has_stroke.then_some(stroke_style),
         scale_factor,
@@ -545,18 +559,27 @@ fn get_or_create_text_paragraphs<'a>(
     text: Pin<&dyn crate::item_rendering::RenderText>,
     scale_factor: ScaleFactor,
     font_context: &mut parley::FontContext,
+    explicit_font_request: Option<FontRequest>,
 ) -> CachedParagraphsGuard<'a> {
-    if let (Some(cache), Some(item_rc)) = (cache, item_rc) {
+    if explicit_font_request.is_none()
+        && let (Some(cache), Some(item_rc)) = (cache, item_rc)
+    {
         let mut entry = cache.inner.get_or_update_cache_entry_ref(item_rc, || {
             #[cfg(feature = "testing")]
             cache.cache_miss_count.set(cache.cache_miss_count.get() + 1);
-            shape_paragraphs(text, Some(item_rc), scale_factor, font_context)
+            shape_paragraphs(text, Some(item_rc), scale_factor, font_context, None)
         });
         let paragraphs = std::mem::take(&mut *entry);
         CachedParagraphsGuard { paragraphs: Some(paragraphs), container: Some(entry) }
     } else {
         CachedParagraphsGuard {
-            paragraphs: Some(shape_paragraphs(text, item_rc, scale_factor, font_context)),
+            paragraphs: Some(shape_paragraphs(
+                text,
+                item_rc,
+                scale_factor,
+                font_context,
+                explicit_font_request,
+            )),
             container: None,
         }
     }
@@ -582,6 +605,7 @@ impl TextParagraph {
         item_renderer: &mut R,
         default_fill_brush: &<R as GlyphRenderer>::PlatformBrush,
         default_stroke_brush: &Option<<R as GlyphRenderer>::PlatformBrush>,
+        target_baseline: Option<PhysicalLength>,
         draw_glyphs: &mut dyn FnMut(
             &mut R,
             &parley::FontData,
@@ -617,6 +641,9 @@ impl TextParagraph {
             for item in line.items() {
                 match item {
                     parley::PositionedLayoutItem::GlyphRun(glyph_run) => {
+                        let y_offset = target_baseline
+                            .map(|baseline| baseline - PhysicalLength::new(glyph_run.baseline()))
+                            .unwrap_or(para_y);
                         let elipsis = if last_line {
                             let (truncated_glyphs, elipsis) =
                                 layout.glyphs_with_elision(&glyph_run);
@@ -626,7 +653,7 @@ impl TextParagraph {
                                 item_renderer,
                                 default_fill_brush,
                                 default_stroke_brush,
-                                para_y,
+                                y_offset,
                                 &mut truncated_glyphs.into_iter(),
                                 draw_glyphs,
                             );
@@ -637,7 +664,7 @@ impl TextParagraph {
                                 item_renderer,
                                 default_fill_brush,
                                 default_stroke_brush,
-                                para_y,
+                                y_offset,
                                 &mut glyph_run.positioned_glyphs(),
                                 draw_glyphs,
                             );
@@ -653,7 +680,7 @@ impl TextParagraph {
                                 run.normalized_coords(),
                                 &run.synthesis(),
                                 default_fill_brush.clone(),
-                                para_y,
+                                y_offset,
                                 &mut core::iter::once(elipsis_glyph),
                             );
                         }
@@ -982,6 +1009,7 @@ impl Layout {
         item_renderer: &mut R,
         default_fill_brush: <R as GlyphRenderer>::PlatformBrush,
         default_stroke_brush: Option<<R as GlyphRenderer>::PlatformBrush>,
+        target_baseline: Option<PhysicalLength>,
         draw_glyphs: &mut dyn FnMut(
             &mut R,
             &parley::FontData,
@@ -999,6 +1027,7 @@ impl Layout {
                 item_renderer,
                 &default_fill_brush,
                 &default_stroke_brush,
+                target_baseline,
                 draw_glyphs,
             );
         }
@@ -1011,6 +1040,101 @@ pub fn draw_text(
     item_rc: Option<&crate::item_tree::ItemRc>,
     size: LogicalSize,
     cache: Option<&TextLayoutCache>,
+) {
+    draw_text_impl(item_renderer, text, item_rc, size, cache, None, None);
+}
+
+pub fn draw_text_with_line_height(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    item_rc: Option<&crate::item_tree::ItemRc>,
+    size: LogicalSize,
+    cache: Option<&TextLayoutCache>,
+    line_height: LogicalLength,
+) {
+    draw_text_impl(item_renderer, text, item_rc, size, cache, Some(line_height), None);
+}
+
+pub fn draw_text_with_line_height_and_baseline(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    item_rc: Option<&crate::item_tree::ItemRc>,
+    size: LogicalSize,
+    cache: Option<&TextLayoutCache>,
+    line_height: LogicalLength,
+    baseline: LogicalLength,
+) {
+    draw_text_impl(item_renderer, text, item_rc, size, cache, Some(line_height), Some(baseline));
+}
+
+pub fn draw_text_with_font_request_line_height_and_baseline(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    font_request: FontRequest,
+    size: LogicalSize,
+    line_height: LogicalLength,
+    baseline: LogicalLength,
+) {
+    draw_text_impl_with_explicit_font_request(
+        item_renderer,
+        text,
+        font_request,
+        size,
+        Some(line_height),
+        Some(baseline),
+    );
+}
+
+fn draw_text_impl(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    item_rc: Option<&crate::item_tree::ItemRc>,
+    size: LogicalSize,
+    cache: Option<&TextLayoutCache>,
+    line_height: Option<LogicalLength>,
+    target_baseline: Option<LogicalLength>,
+) {
+    draw_text_impl_inner(
+        item_renderer,
+        text,
+        item_rc,
+        size,
+        cache,
+        line_height,
+        target_baseline,
+        None,
+    );
+}
+
+fn draw_text_impl_with_explicit_font_request(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    font_request: FontRequest,
+    size: LogicalSize,
+    line_height: Option<LogicalLength>,
+    target_baseline: Option<LogicalLength>,
+) {
+    draw_text_impl_inner(
+        item_renderer,
+        text,
+        None,
+        size,
+        None,
+        line_height,
+        target_baseline,
+        Some(font_request),
+    );
+}
+
+fn draw_text_impl_inner(
+    item_renderer: &mut impl GlyphRenderer,
+    text: Pin<&dyn crate::item_rendering::RenderText>,
+    item_rc: Option<&crate::item_tree::ItemRc>,
+    size: LogicalSize,
+    cache: Option<&TextLayoutCache>,
+    line_height: Option<LogicalLength>,
+    target_baseline: Option<LogicalLength>,
+    explicit_font_request: Option<FontRequest>,
 ) {
     let max_width = size.width_length();
     let max_height = size.height_length();
@@ -1026,6 +1150,7 @@ pub fn draw_text(
     };
 
     let scale_factor = ScaleFactor::new(item_renderer.scale_factor());
+    let target_baseline = target_baseline.map(|baseline| baseline * scale_factor);
 
     let (stroke_brush, stroke_width, stroke_style) = text.stroke();
     let platform_stroke_brush = if !stroke_brush.is_transparent() {
@@ -1045,17 +1170,28 @@ pub fn draw_text(
     };
 
     // The layout_builder is still needed for the elision glyph in layout().
-    let layout_builder = LayoutWithoutLineBreaksBuilder::new(
-        item_rc.map(|item_rc| text.font_request(item_rc)),
+    let layout_font_request =
+        explicit_font_request.clone().or_else(|| item_rc.map(|item_rc| text.font_request(item_rc)));
+    let mut layout_builder = LayoutWithoutLineBreaksBuilder::new(
+        layout_font_request,
         text.wrap(),
         platform_stroke_brush.is_some().then_some(stroke_style),
         scale_factor,
     );
+    if let Some(line_height) = line_height {
+        layout_builder = layout_builder.with_line_height(line_height);
+    }
 
     let mut font_ctx = item_renderer.window().context().font_context().borrow_mut();
 
-    let mut guard =
-        get_or_create_text_paragraphs(cache, item_rc, text, scale_factor, &mut font_ctx);
+    let mut guard = get_or_create_text_paragraphs(
+        cache,
+        item_rc,
+        text,
+        scale_factor,
+        &mut font_ctx,
+        explicit_font_request,
+    );
 
     let (horizontal_align, vertical_align) = text.alignment();
     let text_overflow = text.overflow();
@@ -1095,6 +1231,7 @@ pub fn draw_text(
             item_renderer,
             platform_fill_brush,
             platform_stroke_brush,
+            target_baseline,
             &mut |item_renderer: &mut _,
                   font,
                   font_size,
@@ -1143,7 +1280,7 @@ pub fn link_under_cursor(
     );
 
     let mut guard =
-        get_or_create_text_paragraphs(cache, Some(item_rc), text, scale_factor, font_context);
+        get_or_create_text_paragraphs(cache, Some(item_rc), text, scale_factor, font_context, None);
 
     let (horizontal_align, vertical_align) = text.alignment();
 
@@ -1288,6 +1425,7 @@ pub fn draw_text_input(
             item_renderer,
             platform_fill_brush,
             None,
+            None,
             &mut |item_renderer: &mut _,
                   font,
                   font_size,
@@ -1425,6 +1563,31 @@ pub fn font_metrics(
         x_height: metrics.x_height.unwrap_or_default() * logical_pixel_size / units_per_em,
         cap_height: metrics.cap_height.unwrap_or_default() * logical_pixel_size / units_per_em,
     }
+}
+
+pub fn font_selection_diagnostics(
+    font_ctx: &mut parley::FontContext,
+    font_request: FontRequest,
+) -> Option<(String, [Option<f32>; 6])> {
+    let font =
+        font_request.query_fontique(&mut font_ctx.collection, &mut font_ctx.source_cache)?;
+    let family_name = font_ctx.collection.family_name(font.family.0)?.to_string();
+    let face = skrifa::FontRef::from_index(font.blob.data(), font.index).ok()?;
+    let char_map = font.charmap()?;
+    let pixel_size = font_request.pixel_size.unwrap_or(DEFAULT_FONT_SIZE);
+    let location = face.axes().location(font.synthesis.variation_settings());
+    let glyph_metrics = skrifa::metrics::GlyphMetrics::new(
+        &face,
+        skrifa::instance::Size::new(pixel_size.get()),
+        &location,
+    );
+    let mut advances = [None; 6];
+    for (index, ch) in ['i', 'j', 'm', 'W', '1', ' '].into_iter().enumerate() {
+        advances[index] = char_map
+            .map(ch)
+            .and_then(|glyph_index| glyph_metrics.advance_width(glyph_index.into()));
+    }
+    Some((family_name, advances))
 }
 
 pub fn text_input_byte_offset_for_position(

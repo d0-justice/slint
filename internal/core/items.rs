@@ -24,20 +24,22 @@ use crate::api::LogicalPosition;
 use crate::graphics::{Brush, Color, FontRequest, Image};
 use crate::input::{
     FocusEvent, FocusEventResult, InputEventFilterResult, InputEventResult, InternalKeyEvent,
-    KeyEventResult, KeyEventType, Keys, MouseEvent,
+    KeyEventResult, KeyEventType, Keys, MouseEvent, key_codes,
 };
 use crate::item_rendering::{CachedRenderingData, RenderBorderRectangle, RenderRectangle};
 use crate::item_tree::ItemTreeRc;
 pub use crate::item_tree::{ItemRc, ItemTreeVTable};
 use crate::layout::LayoutInfo;
 use crate::lengths::{
-    LogicalBorderRadius, LogicalLength, LogicalRect, LogicalSize, LogicalVector, PointLengths,
-    RectLengths,
+    LogicalBorderRadius, LogicalLength, LogicalPoint, LogicalRect, LogicalSize, LogicalVector,
+    PointLengths, RectLengths,
 };
 pub use crate::menus::MenuItem;
 #[cfg(feature = "rtti")]
 use crate::rtti::*;
-use crate::window::{WindowAdapter, WindowAdapterRc, WindowInner};
+use crate::window::{
+    InputMethodProperties, InputMethodRequest, WindowAdapter, WindowAdapterRc, WindowInner,
+};
 use crate::{Callback, Coord, Property, SharedString};
 use alloc::rc::Rc;
 use const_field_offset::FieldOffsets;
@@ -77,7 +79,14 @@ type PointerScrollEventArg = (PointerScrollEvent,);
 type PointArg = (LogicalPosition,);
 type MenuEntryArg = (MenuEntry,);
 type StringArg = (SharedString,);
+type ConsoleImeEventArg = (SharedString, i32, i32);
+type ConsolePointerEventArg = (f32, f32, i32, i32);
+type ConsoleWheelEventArg = (f32, f32, f32, f32);
 type MenuEntryModel = crate::model::ModelRc<MenuEntry>;
+type IntModel = crate::model::ModelRc<i32>;
+type FloatModel = crate::model::ModelRc<f32>;
+type ColorModel = crate::model::ModelRc<Color>;
+type StringModel = crate::model::ModelRc<SharedString>;
 
 #[cfg(all(feature = "ffi", windows))]
 #[macro_export]
@@ -1811,6 +1820,536 @@ impl ItemConsts for BoxShadow {
 
 declare_item_vtable! {
     fn slint_get_BoxShadowVTable() -> BoxShadowVTable for BoxShadow
+}
+
+#[repr(C)]
+#[derive(FieldOffsets, Default, SlintElement)]
+#[pin]
+/// Spike item for component-level custom GPU rendering experiments.
+pub struct CustomGpuItem {
+    pub grid_color: Property<Color>,
+    pub background: Property<Color>,
+    pub cell_width: Property<LogicalLength>,
+    pub cell_height: Property<LogicalLength>,
+    pub has_focus: Property<bool>,
+    pub pointer_event_count: Property<i32>,
+    pub key_event_count: Property<i32>,
+    pub cached_rendering_data: CachedRenderingData,
+}
+
+impl Item for CustomGpuItem {
+    fn init(self: Pin<&Self>, _self_rc: &ItemRc) {}
+
+    fn deinit(self: Pin<&Self>, _window_adapter: &Rc<dyn WindowAdapter>) {}
+
+    fn layout_info(
+        self: Pin<&Self>,
+        _orientation: Orientation,
+        _cross_axis_constraint: Coord,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> LayoutInfo {
+        LayoutInfo { stretch: 1., ..LayoutInfo::default() }
+    }
+
+    fn input_event_filter_before_children(
+        self: Pin<&Self>,
+        event: &MouseEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+        _: &mut MouseCursor,
+    ) -> InputEventFilterResult {
+        match event {
+            MouseEvent::Exit => InputEventFilterResult::ForwardAndIgnore,
+            _ => InputEventFilterResult::ForwardAndInterceptGrab,
+        }
+    }
+
+    fn input_event(
+        self: Pin<&Self>,
+        event: &MouseEvent,
+        window_adapter: &Rc<dyn WindowAdapter>,
+        self_rc: &ItemRc,
+        _: &mut MouseCursor,
+    ) -> InputEventResult {
+        match event {
+            MouseEvent::Pressed { .. } => {
+                WindowInner::from_pub(window_adapter.window()).set_focus_item(
+                    self_rc,
+                    true,
+                    FocusReason::PointerClick,
+                );
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                InputEventResult::GrabMouse
+            }
+            MouseEvent::Released { .. }
+            | MouseEvent::Moved { .. }
+            | MouseEvent::Wheel { .. }
+            | MouseEvent::Exit => {
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                InputEventResult::EventAccepted
+            }
+            MouseEvent::PinchGesture { .. }
+            | MouseEvent::RotationGesture { .. }
+            | MouseEvent::DragMove(..)
+            | MouseEvent::Drop(..) => InputEventResult::EventIgnored,
+        }
+    }
+
+    fn focus_event(
+        self: Pin<&Self>,
+        event: &FocusEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> FocusEventResult {
+        match event {
+            FocusEvent::FocusIn(_) => self.has_focus.set(true),
+            FocusEvent::FocusOut(_) => self.has_focus.set(false),
+        }
+        FocusEventResult::FocusAccepted
+    }
+
+    fn capture_key_event(
+        self: Pin<&Self>,
+        _: &InternalKeyEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> KeyEventResult {
+        KeyEventResult::EventIgnored
+    }
+
+    fn key_event(
+        self: Pin<&Self>,
+        event: &InternalKeyEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> KeyEventResult {
+        if matches!(event.event_type, KeyEventType::KeyPressed) {
+            self.key_event_count.set(self.key_event_count() + 1);
+            KeyEventResult::EventAccepted
+        } else {
+            KeyEventResult::EventIgnored
+        }
+    }
+
+    fn render(
+        self: Pin<&Self>,
+        backend: &mut ItemRendererRef,
+        self_rc: &ItemRc,
+        size: LogicalSize,
+    ) -> RenderingResult {
+        (*backend).draw_custom_gpu_item(self, self_rc, size, &self.cached_rendering_data);
+        RenderingResult::ContinueRenderingChildren
+    }
+
+    fn bounding_rect(
+        self: Pin<&Self>,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+        geometry: LogicalRect,
+    ) -> LogicalRect {
+        geometry
+    }
+
+    fn clips_children(self: Pin<&Self>) -> bool {
+        false
+    }
+}
+
+impl ItemConsts for CustomGpuItem {
+    const cached_rendering_data_offset: const_field_offset::FieldOffset<
+        CustomGpuItem,
+        CachedRenderingData,
+    > = CustomGpuItem::FIELD_OFFSETS.cached_rendering_data().as_unpinned_projection();
+}
+
+declare_item_vtable! {
+    fn slint_get_CustomGpuItemVTable() -> CustomGpuItemVTable for CustomGpuItem
+}
+
+#[repr(C)]
+#[derive(FieldOffsets, Default, SlintElement)]
+#[pin]
+/// MVP item for a Slint-managed terminal renderer experiment.
+pub struct ConsoleView {
+    pub text: Property<SharedString>,
+    pub structured_mode: Property<bool>,
+    pub cell_texts: Property<StringModel>,
+    pub cell_rows: Property<IntModel>,
+    pub cell_columns: Property<IntModel>,
+    pub cell_foregrounds: Property<ColorModel>,
+    pub cell_backgrounds: Property<ColorModel>,
+    pub cell_flags: Property<IntModel>,
+    pub batch_kinds: Property<IntModel>,
+    pub batch_xs: Property<FloatModel>,
+    pub batch_ys: Property<FloatModel>,
+    pub batch_widths: Property<FloatModel>,
+    pub batch_heights: Property<FloatModel>,
+    pub batch_src_xs: Property<FloatModel>,
+    pub batch_src_ys: Property<FloatModel>,
+    pub batch_src_widths: Property<FloatModel>,
+    pub batch_src_heights: Property<FloatModel>,
+    pub batch_colors: Property<ColorModel>,
+    pub batch_texts: Property<StringModel>,
+    pub batch_glyph_ids: Property<StringModel>,
+    pub batch_glyph_fallbacks: Property<IntModel>,
+    pub batch_rows: Property<IntModel>,
+    pub batch_columns: Property<IntModel>,
+    pub batch_flags: Property<IntModel>,
+    pub snapshot_rows: Property<i32>,
+    pub snapshot_columns: Property<i32>,
+    pub cursor_row: Property<i32>,
+    pub cursor_column: Property<i32>,
+    pub cursor_visible: Property<bool>,
+    pub cursor_shape: Property<i32>,
+    pub cursor_wide: Property<bool>,
+    pub ime_preedit_text: Property<SharedString>,
+    pub ime_preedit_selection_start: Property<i32>,
+    pub ime_preedit_selection_end: Property<i32>,
+    pub ime_cursor_rect_x: Property<f32>,
+    pub ime_cursor_rect_y: Property<f32>,
+    pub ime_cursor_rect_width: Property<f32>,
+    pub ime_cursor_rect_height: Property<f32>,
+    pub ime_update_count: Property<i32>,
+    pub ime_commit_count: Property<i32>,
+    pub background: Property<Color>,
+    pub foreground: Property<Color>,
+    pub selection_background: Property<Color>,
+    pub cursor_color: Property<Color>,
+    pub cell_width: Property<LogicalLength>,
+    pub cell_height: Property<LogicalLength>,
+    pub font_family: Property<SharedString>,
+    pub font_size: Property<LogicalLength>,
+    pub has_focus: Property<bool>,
+    pub pointer_event_count: Property<i32>,
+    pub wheel_event_count: Property<i32>,
+    pub key_event_count: Property<i32>,
+    pub draw_command_count: Property<i32>,
+    pub terminal_glyph_metadata_count: Property<i32>,
+    pub terminal_glyph_metadata_present: Property<bool>,
+    pub terminal_glyph_run_draw_count: Property<i32>,
+    pub terminal_glyph_run_glyph_count: Property<i32>,
+    pub terminal_glyph_run_metadata_consumed: Property<bool>,
+    pub terminal_glyph_atlas_instance_present: Property<bool>,
+    pub terminal_glyph_atlas_generation: Property<i32>,
+    pub terminal_glyph_atlas_rebuild_count: Property<i32>,
+    pub terminal_glyph_atlas_texture_count: Property<i32>,
+    pub terminal_glyph_atlas_rendered_glyph_count: Property<i32>,
+    pub terminal_glyph_atlas_upload_count: Property<i32>,
+    pub terminal_glyph_atlas_texture_alloc_count: Property<i32>,
+    pub terminal_glyph_font_cache_lookup_delta: Property<i32>,
+    pub terminal_glyph_font_cache_insert_delta: Property<i32>,
+    pub terminal_glyph_font_cache_font_count: Property<i32>,
+    pub terminal_glyph_text_context_observed: Property<bool>,
+    pub terminal_glyph_baseline_y: Property<f32>,
+    pub terminal_glyph_cell_y: Property<f32>,
+    pub terminal_glyph_cell_height: Property<f32>,
+    pub terminal_glyph_last_cell_y: Property<f32>,
+    pub terminal_glyph_fixed_cell_advance_enabled: Property<bool>,
+    pub terminal_glyph_fixed_cell_advance: Property<f32>,
+    pub terminal_selection_cell_y: Property<f32>,
+    pub terminal_selection_cell_height: Property<f32>,
+    pub terminal_selection_last_cell_y: Property<f32>,
+    pub terminal_cursor_cell_y: Property<f32>,
+    pub terminal_cursor_cell_height: Property<f32>,
+    pub terminal_cursor_last_cell_y: Property<f32>,
+    pub damage_generation: Property<i32>,
+    pub rows: Property<i32>,
+    pub columns: Property<i32>,
+    pub input: Callback<StringArg>,
+    pub ime_preedit: Callback<ConsoleImeEventArg>,
+    pub ime_commit: Callback<StringArg>,
+    pub pointer_event: Callback<ConsolePointerEventArg>,
+    pub wheel_event: Callback<ConsoleWheelEventArg>,
+    pub cached_rendering_data: CachedRenderingData,
+}
+
+impl Item for ConsoleView {
+    fn init(self: Pin<&Self>, _self_rc: &ItemRc) {}
+
+    fn deinit(self: Pin<&Self>, _window_adapter: &Rc<dyn WindowAdapter>) {}
+
+    fn layout_info(
+        self: Pin<&Self>,
+        _orientation: Orientation,
+        _cross_axis_constraint: Coord,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> LayoutInfo {
+        LayoutInfo { stretch: 1., ..LayoutInfo::default() }
+    }
+
+    fn input_event_filter_before_children(
+        self: Pin<&Self>,
+        event: &MouseEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+        _: &mut MouseCursor,
+    ) -> InputEventFilterResult {
+        match event {
+            MouseEvent::Exit => InputEventFilterResult::ForwardAndIgnore,
+            _ => InputEventFilterResult::ForwardAndInterceptGrab,
+        }
+    }
+
+    fn input_event(
+        self: Pin<&Self>,
+        event: &MouseEvent,
+        window_adapter: &Rc<dyn WindowAdapter>,
+        self_rc: &ItemRc,
+        _: &mut MouseCursor,
+    ) -> InputEventResult {
+        match event {
+            MouseEvent::Pressed { position, button, .. } => {
+                WindowInner::from_pub(window_adapter.window()).set_focus_item(
+                    self_rc,
+                    true,
+                    FocusReason::PointerClick,
+                );
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                self.damage_generation.set(self.damage_generation() + 1);
+                Self::FIELD_OFFSETS.pointer_event().apply_pin(self).call(&(
+                    position.x,
+                    position.y,
+                    1,
+                    console_pointer_button(*button),
+                ));
+                InputEventResult::GrabMouse
+            }
+            MouseEvent::Wheel { position, delta_x, delta_y, .. } => {
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                self.wheel_event_count.set(self.wheel_event_count() + 1);
+                self.damage_generation.set(self.damage_generation() + 1);
+                Self::FIELD_OFFSETS
+                    .wheel_event()
+                    .apply_pin(self)
+                    .call(&(position.x, position.y, *delta_x, *delta_y));
+                InputEventResult::EventAccepted
+            }
+            MouseEvent::Released { position, button, .. } => {
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                Self::FIELD_OFFSETS.pointer_event().apply_pin(self).call(&(
+                    position.x,
+                    position.y,
+                    2,
+                    console_pointer_button(*button),
+                ));
+                InputEventResult::EventAccepted
+            }
+            MouseEvent::Moved { position, .. } => {
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                Self::FIELD_OFFSETS
+                    .pointer_event()
+                    .apply_pin(self)
+                    .call(&(position.x, position.y, 0, 0));
+                InputEventResult::EventAccepted
+            }
+            MouseEvent::Exit => {
+                self.pointer_event_count.set(self.pointer_event_count() + 1);
+                Self::FIELD_OFFSETS.pointer_event().apply_pin(self).call(&(0.0, 0.0, 3, 0));
+                InputEventResult::EventAccepted
+            }
+            MouseEvent::PinchGesture { .. }
+            | MouseEvent::RotationGesture { .. }
+            | MouseEvent::DragMove(..)
+            | MouseEvent::Drop(..) => InputEventResult::EventIgnored,
+        }
+    }
+
+    fn focus_event(
+        self: Pin<&Self>,
+        event: &FocusEvent,
+        window_adapter: &Rc<dyn WindowAdapter>,
+        self_rc: &ItemRc,
+    ) -> FocusEventResult {
+        match event {
+            FocusEvent::FocusIn(_) => {
+                self.has_focus.set(true);
+                WindowInner::from_pub(window_adapter.window()).set_text_input_focused(true);
+                if let Some(w) = window_adapter.internal(crate::InternalToken) {
+                    w.input_method_request(InputMethodRequest::Enable(console_ime_properties(
+                        self, self_rc,
+                    )));
+                }
+            }
+            FocusEvent::FocusOut(_) => {
+                self.has_focus.set(false);
+                self.ime_preedit_text.set(Default::default());
+                self.ime_preedit_selection_start.set(-1);
+                self.ime_preedit_selection_end.set(-1);
+                WindowInner::from_pub(window_adapter.window()).set_text_input_focused(false);
+                if let Some(w) = window_adapter.internal(crate::InternalToken) {
+                    w.input_method_request(InputMethodRequest::Disable);
+                }
+            }
+        }
+        self.damage_generation.set(self.damage_generation() + 1);
+        FocusEventResult::FocusAccepted
+    }
+
+    fn capture_key_event(
+        self: Pin<&Self>,
+        _: &InternalKeyEvent,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+    ) -> KeyEventResult {
+        KeyEventResult::EventIgnored
+    }
+
+    fn key_event(
+        self: Pin<&Self>,
+        event: &InternalKeyEvent,
+        window_adapter: &Rc<dyn WindowAdapter>,
+        self_rc: &ItemRc,
+    ) -> KeyEventResult {
+        match event.event_type {
+            KeyEventType::UpdateComposition => {
+                self.key_event_count.set(self.key_event_count() + 1);
+                self.ime_update_count.set(self.ime_update_count() + 1);
+                self.damage_generation.set(self.damage_generation() + 1);
+                self.ime_preedit_text.set(event.preedit_text.clone());
+                let (selection_start, selection_end) = event
+                    .preedit_selection
+                    .clone()
+                    .map(|range| (range.start, range.end))
+                    .unwrap_or((-1, -1));
+                self.ime_preedit_selection_start.set(selection_start);
+                self.ime_preedit_selection_end.set(selection_end);
+                Self::FIELD_OFFSETS.ime_preedit().apply_pin(self).call(&(
+                    event.preedit_text.clone(),
+                    selection_start,
+                    selection_end,
+                ));
+                if let Some(w) = window_adapter.internal(crate::InternalToken) {
+                    w.input_method_request(InputMethodRequest::Update(console_ime_properties(
+                        self, self_rc,
+                    )));
+                }
+                return KeyEventResult::EventAccepted;
+            }
+            KeyEventType::CommitComposition => {
+                self.key_event_count.set(self.key_event_count() + 1);
+                self.ime_commit_count.set(self.ime_commit_count() + 1);
+                self.damage_generation.set(self.damage_generation() + 1);
+                self.ime_preedit_text.set(Default::default());
+                self.ime_preedit_selection_start.set(-1);
+                self.ime_preedit_selection_end.set(-1);
+                let text = event.key_event.text.clone();
+                if !text.is_empty() {
+                    Self::FIELD_OFFSETS.ime_commit().apply_pin(self).call(&(text,));
+                }
+                if let Some(w) = window_adapter.internal(crate::InternalToken) {
+                    w.input_method_request(InputMethodRequest::Update(console_ime_properties(
+                        self, self_rc,
+                    )));
+                }
+                return KeyEventResult::EventAccepted;
+            }
+            KeyEventType::KeyReleased => return KeyEventResult::EventIgnored,
+            KeyEventType::KeyPressed => {}
+        }
+        if matches!(event.event_type, KeyEventType::KeyPressed) {
+            self.key_event_count.set(self.key_event_count() + 1);
+            self.damage_generation.set(self.damage_generation() + 1);
+            let text = if event.key_event.text.starts_with(key_codes::Return) {
+                SharedString::from("\r")
+            } else if event.key_event.text.starts_with(key_codes::Backspace) {
+                SharedString::from("\u{8}")
+            } else {
+                event.key_event.text.clone()
+            };
+            if !text.is_empty() {
+                Self::FIELD_OFFSETS.input().apply_pin(self).call(&(text,));
+            }
+            KeyEventResult::EventAccepted
+        } else {
+            KeyEventResult::EventIgnored
+        }
+    }
+
+    fn render(
+        self: Pin<&Self>,
+        backend: &mut ItemRendererRef,
+        self_rc: &ItemRc,
+        size: LogicalSize,
+    ) -> RenderingResult {
+        if self.has_focus() {
+            if let Some(w) = backend.window().window_adapter().internal(crate::InternalToken) {
+                w.input_method_request(InputMethodRequest::Update(console_ime_properties(
+                    self, self_rc,
+                )));
+            }
+        }
+        (*backend).draw_console_view(self, self_rc, size, &self.cached_rendering_data);
+        RenderingResult::ContinueRenderingChildren
+    }
+
+    fn bounding_rect(
+        self: Pin<&Self>,
+        _window_adapter: &Rc<dyn WindowAdapter>,
+        _self_rc: &ItemRc,
+        geometry: LogicalRect,
+    ) -> LogicalRect {
+        geometry
+    }
+
+    fn clips_children(self: Pin<&Self>) -> bool {
+        false
+    }
+}
+
+fn console_pointer_button(button: crate::input::PointerEventButton) -> i32 {
+    match button {
+        crate::input::PointerEventButton::Left => 1,
+        crate::input::PointerEventButton::Right => 2,
+        crate::input::PointerEventButton::Middle => 3,
+        crate::input::PointerEventButton::Back
+        | crate::input::PointerEventButton::Forward
+        | crate::input::PointerEventButton::Other => 0,
+    }
+}
+
+fn console_ime_properties(self_: Pin<&ConsoleView>, self_rc: &ItemRc) -> InputMethodProperties {
+    let cursor_col = self_.cursor_column().max(0) as f32;
+    let cursor_row = self_.cursor_row().max(0) as f32;
+    let cell_width = self_.cell_width().get();
+    let cell_height = self_.cell_height().get();
+    let cursor_width = if self_.cursor_wide() { cell_width * 2.0 } else { cell_width };
+    let cursor_origin = self_rc
+        .map_to_native_window(LogicalPoint::new(cursor_col * cell_width, cursor_row * cell_height));
+    self_.ime_cursor_rect_x.set(cursor_origin.x);
+    self_.ime_cursor_rect_y.set(cursor_origin.y);
+    self_.ime_cursor_rect_width.set(cursor_width);
+    self_.ime_cursor_rect_height.set(cell_height);
+
+    InputMethodProperties {
+        text: Default::default(),
+        cursor_position: 0,
+        anchor_position: None,
+        preedit_text: self_.ime_preedit_text(),
+        preedit_offset: 0,
+        cursor_rect_origin: crate::api::LogicalPosition::from_euclid(cursor_origin),
+        cursor_rect_size: crate::api::LogicalSize::new(cursor_width, cell_height),
+        anchor_point: crate::api::LogicalPosition::from_euclid(
+            cursor_origin + LogicalVector::new(0.0, cell_height),
+        ),
+        input_type: crate::items::InputType::Text,
+        clip_rect: Some(LogicalRect::new(
+            self_rc.map_to_native_window(Default::default()),
+            self_rc.geometry().size,
+        )),
+    }
+}
+
+impl ItemConsts for ConsoleView {
+    const cached_rendering_data_offset: const_field_offset::FieldOffset<
+        ConsoleView,
+        CachedRenderingData,
+    > = ConsoleView::FIELD_OFFSETS.cached_rendering_data().as_unpinned_projection();
+}
+
+declare_item_vtable! {
+    fn slint_get_ConsoleViewVTable() -> ConsoleViewVTable for ConsoleView
 }
 
 declare_item_vtable! {

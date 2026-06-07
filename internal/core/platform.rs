@@ -373,6 +373,18 @@ pub enum WindowEvent {
         /// ```
         text: SharedString,
     },
+    /// The input method updates the current pre-edit composition.
+    ImePreedit {
+        /// The current pre-edit text.
+        text: SharedString,
+        /// Selection within the pre-edit text.
+        preedit_selection: Option<core::ops::Range<i32>>,
+    },
+    /// The input method commits the current composition.
+    ImeCommit {
+        /// The committed text.
+        text: SharedString,
+    },
     /// The window's scale factor has changed. This can happen for example when the display's resolution
     /// changes, the user selects a new scale factor in the system settings, or the window is moved to a
     /// different screen.

@@ -315,6 +315,8 @@ fn gen_corelib(
         "TextInput",
         "Clip",
         "BoxShadow",
+        "CustomGpuItem",
+        "ConsoleView",
         "Transform",
         "Opacity",
         "Layer",

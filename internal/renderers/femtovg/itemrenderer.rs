@@ -1,9 +1,10 @@
 // Copyright © SixtyFPS GmbH <info@slint.dev>
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use euclid::approxeq::ApproxEq;
 use femtovg::Transform2D;
@@ -11,18 +12,20 @@ use i_slint_core::graphics::boxshadowcache::BoxShadowCache;
 use i_slint_core::graphics::euclid::num::Zero;
 use i_slint_core::graphics::euclid::{self};
 use i_slint_core::graphics::rendering_metrics_collector::RenderingMetrics;
-use i_slint_core::graphics::{IntRect, Point, Size};
+use i_slint_core::graphics::{FontRequest, IntRect, Point, Size};
 use i_slint_core::item_rendering::{
-    CachedRenderingData, ItemCache, ItemRenderer, RenderBorderRectangle, RenderImage,
-    RenderRectangle, RenderText,
+    CachedRenderingData, HasFont, ItemCache, ItemRenderer, PlainOrStyledText,
+    RenderBorderRectangle, RenderImage, RenderRectangle, RenderString, RenderText,
 };
 use i_slint_core::items::{
     self, Clip, FillRule, ImageRendering, ImageTiling, ItemRc, Layer, Opacity, RenderingResult,
+    TextHorizontalAlignment, TextOverflow, TextStrokeStyle, TextVerticalAlignment, TextWrap,
 };
 use i_slint_core::lengths::{
     LogicalBorderRadius, LogicalLength, LogicalPoint, LogicalRect, LogicalSize, LogicalVector,
     RectLengths, ScaleFactor, logical_size_from_api,
 };
+use i_slint_core::model::Model;
 use i_slint_core::textlayout::sharedparley::{self, GlyphRenderer, fontique, parley};
 use i_slint_core::{Brush, Color, ImageInner, SharedString};
 
@@ -32,7 +35,883 @@ use super::PhysicalSize;
 use super::images::{Texture, TextureCacheKey};
 use super::{PhysicalBorderRadius, PhysicalLength, PhysicalPoint, PhysicalRect, font_cache};
 
+static EASY_AGENT_CONSOLE_VIEW_PANIC_FIRED: AtomicBool = AtomicBool::new(false);
+static EASY_AGENT_CONSOLE_VIEW_FONT_DIAG_FIRED: AtomicBool = AtomicBool::new(false);
+static EASY_AGENT_CONSOLE_VIEW_FINAL_FONT_DATA_DIAG_FIRED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static CONSOLE_VIEW_FIXED_CELL_ADVANCE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
 type FemtovgBoxShadowCache<R> = BoxShadowCache<ItemGraphicsCacheEntry<R>>;
+
+enum ConsoleViewMvpCommand {
+    FillRect { x: f32, y: f32, width: f32, height: f32, color: Color },
+    DrawTextLine { row: usize, text: SharedString, color: Color },
+    DrawCursor { col: usize, row: usize, color: Color },
+}
+
+const CONSOLE_CELL_FLAG_WIDE: i32 = 1 << 0;
+const CONSOLE_CELL_FLAG_HIDDEN: i32 = 1 << 3;
+const CONSOLE_CELL_FLAG_STRIKEOUT: i32 = 1 << 4;
+const CONSOLE_CELL_FLAG_UNDERLINE: i32 = 1 << 5;
+
+enum ConsoleViewStructuredCommand {
+    FillRect { x: f32, y: f32, width: f32, height: f32, color: Color },
+    DrawCellText { col: usize, row: usize, text: SharedString, color: Color },
+    DrawDecoration { col: usize, row: usize, cols: usize, color: Color, underline: bool },
+    DrawCursor { col: usize, row: usize, width_cols: usize, color: Color, shape: i32 },
+}
+
+enum ConsoleViewBatchCommand {
+    FillRect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+    },
+    FillSelection {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+    },
+    DrawText {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        text: SharedString,
+        color: Color,
+        terminal_glyph_id: SharedString,
+        terminal_glyph_fallback: i32,
+    },
+    DrawLine {
+        x: f32,
+        y: f32,
+        width: f32,
+        color: Color,
+    },
+    DrawCursor {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+        shape: i32,
+    },
+    ScrollViewport,
+}
+
+#[derive(Clone)]
+struct TerminalGlyphMetadata {
+    id: SharedString,
+    fallback: i32,
+}
+
+#[derive(Default)]
+struct ConsoleViewGlyphRunObservation {
+    draw_count: i32,
+    glyph_count: i32,
+    metadata_consumed: bool,
+    atlas_instance_present: bool,
+    atlas_generation: i32,
+    atlas_rebuild_count: i32,
+    atlas_texture_count: i32,
+    atlas_rendered_glyph_count: i32,
+    atlas_upload_count: i32,
+    atlas_texture_alloc_count: i32,
+    font_cache_lookup_delta: i32,
+    font_cache_insert_delta: i32,
+    font_cache_font_count: i32,
+    text_context_observed: bool,
+    glyph_baseline_y: f32,
+    glyph_cell_y: f32,
+    glyph_cell_height: f32,
+    glyph_last_cell_y: f32,
+    selection_cell_y: f32,
+    selection_cell_height: f32,
+    selection_last_cell_y: f32,
+    cursor_cell_y: f32,
+    cursor_cell_height: f32,
+    cursor_last_cell_y: f32,
+    fixed_cell_advance_enabled: bool,
+    fixed_cell_advance: f32,
+}
+
+struct ConsoleViewText {
+    text: SharedString,
+    color: Brush,
+    font_request: FontRequest,
+}
+
+impl HasFont for ConsoleViewText {
+    fn font_request(self: Pin<&Self>, _self_rc: &ItemRc) -> FontRequest {
+        self.font_request.clone()
+    }
+}
+
+impl RenderString for ConsoleViewText {
+    fn text(self: Pin<&Self>) -> PlainOrStyledText {
+        PlainOrStyledText::Plain(self.text.clone())
+    }
+}
+
+impl RenderText for ConsoleViewText {
+    fn target_size(self: Pin<&Self>) -> LogicalSize {
+        LogicalSize::default()
+    }
+
+    fn color(self: Pin<&Self>) -> Brush {
+        self.color.clone()
+    }
+
+    fn alignment(self: Pin<&Self>) -> (TextHorizontalAlignment, TextVerticalAlignment) {
+        (TextHorizontalAlignment::Left, TextVerticalAlignment::Top)
+    }
+
+    fn wrap(self: Pin<&Self>) -> TextWrap {
+        TextWrap::NoWrap
+    }
+
+    fn overflow(self: Pin<&Self>) -> TextOverflow {
+        TextOverflow::Clip
+    }
+
+    fn stroke(self: Pin<&Self>) -> (Brush, LogicalLength, TextStrokeStyle) {
+        Default::default()
+    }
+
+    fn is_markdown(self: Pin<&Self>) -> bool {
+        false
+    }
+
+    fn link_color(self: Pin<&Self>) -> Color {
+        Default::default()
+    }
+}
+
+fn console_view_font_request(item: Pin<&items::ConsoleView>, item_rc: &ItemRc) -> FontRequest {
+    items::WindowItem::resolved_font_request(
+        item_rc,
+        item.font_family(),
+        0,
+        item.font_size(),
+        LogicalLength::default(),
+        false,
+    )
+}
+
+const CONSOLE_BATCH_KIND_FILL_BACKGROUND: i32 = 1;
+const CONSOLE_BATCH_KIND_DRAW_GLYPH: i32 = 2;
+const CONSOLE_BATCH_KIND_DRAW_DECORATION: i32 = 3;
+const CONSOLE_BATCH_KIND_FILL_SELECTION: i32 = 4;
+const CONSOLE_BATCH_KIND_SCROLL_VIEWPORT: i32 = 5;
+const CONSOLE_BATCH_KIND_DRAW_CURSOR: i32 = 6;
+const CONSOLE_BATCH_KIND_FILL_SCROLLBAR_TRACK: i32 = 7;
+const CONSOLE_BATCH_KIND_FILL_SCROLLBAR_THUMB: i32 = 8;
+const CONSOLE_BATCH_KIND_FILL_LINK_HOVER: i32 = 9;
+
+fn console_view_batch_commands(
+    selection_background: Color,
+    item: Pin<&items::ConsoleView>,
+) -> Option<Vec<ConsoleViewBatchCommand>> {
+    let kinds = item.batch_kinds();
+    let count = kinds.row_count();
+    if count == 0 {
+        return None;
+    }
+
+    let xs = item.batch_xs();
+    let ys = item.batch_ys();
+    let widths = item.batch_widths();
+    let heights = item.batch_heights();
+    let colors = item.batch_colors();
+    let texts = item.batch_texts();
+    let glyph_ids = item.batch_glyph_ids();
+    let glyph_fallbacks = item.batch_glyph_fallbacks();
+    let flags = item.batch_flags();
+    let mut commands = Vec::with_capacity(count);
+
+    for index in 0..count {
+        let Some(kind) = kinds.row_data(index) else {
+            continue;
+        };
+        let x = xs.row_data(index).unwrap_or_default();
+        let y = ys.row_data(index).unwrap_or_default();
+        let width = widths.row_data(index).unwrap_or_default();
+        let height = heights.row_data(index).unwrap_or_default();
+        let color = colors.row_data(index).unwrap_or(item.foreground());
+        let flags = flags.row_data(index).unwrap_or_default();
+
+        match kind {
+            CONSOLE_BATCH_KIND_FILL_BACKGROUND => {
+                commands.push(ConsoleViewBatchCommand::FillRect { x, y, width, height, color });
+            }
+            CONSOLE_BATCH_KIND_DRAW_GLYPH => {
+                let text = texts.row_data(index).unwrap_or_default();
+                if !text.is_empty() {
+                    commands.push(ConsoleViewBatchCommand::DrawText {
+                        x,
+                        y,
+                        width,
+                        height,
+                        text,
+                        color,
+                        terminal_glyph_id: glyph_ids.row_data(index).unwrap_or_default(),
+                        terminal_glyph_fallback: glyph_fallbacks
+                            .row_data(index)
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+            CONSOLE_BATCH_KIND_DRAW_DECORATION => {
+                commands.push(ConsoleViewBatchCommand::DrawLine { x, y, width, color });
+            }
+            CONSOLE_BATCH_KIND_FILL_SELECTION => {
+                commands.push(ConsoleViewBatchCommand::FillSelection {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: selection_background,
+                });
+            }
+            CONSOLE_BATCH_KIND_SCROLL_VIEWPORT => {
+                commands.push(ConsoleViewBatchCommand::ScrollViewport);
+            }
+            CONSOLE_BATCH_KIND_DRAW_CURSOR => {
+                commands.push(ConsoleViewBatchCommand::DrawCursor {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                    shape: flags & 0x03,
+                });
+            }
+            CONSOLE_BATCH_KIND_FILL_SCROLLBAR_TRACK
+            | CONSOLE_BATCH_KIND_FILL_SCROLLBAR_THUMB
+            | CONSOLE_BATCH_KIND_FILL_LINK_HOVER => {
+                commands.push(ConsoleViewBatchCommand::FillRect { x, y, width, height, color });
+            }
+            _ => {}
+        }
+    }
+
+    Some(commands)
+}
+
+fn console_view_structured_commands(
+    columns: usize,
+    rows: usize,
+    cell_width: f32,
+    cell_height: f32,
+    background: Color,
+    fallback_foreground: Color,
+    cursor_color: Color,
+    item: Pin<&items::ConsoleView>,
+) -> Option<Vec<ConsoleViewStructuredCommand>> {
+    if !item.structured_mode() {
+        return None;
+    }
+    let texts = item.cell_texts();
+    let count = texts.row_count();
+
+    let cell_rows = item.cell_rows();
+    let cell_columns = item.cell_columns();
+    let cell_foregrounds = item.cell_foregrounds();
+    let cell_backgrounds = item.cell_backgrounds();
+    let cell_flags = item.cell_flags();
+    let mut commands = Vec::with_capacity(count * 3 + 2);
+
+    commands.push(ConsoleViewStructuredCommand::FillRect {
+        x: 0.,
+        y: 0.,
+        width: columns as f32 * cell_width,
+        height: rows as f32 * cell_height,
+        color: background,
+    });
+
+    for index in 0..count {
+        let Some(text) = texts.row_data(index) else {
+            continue;
+        };
+        let Some(row) = cell_rows.row_data(index) else {
+            continue;
+        };
+        let Some(col) = cell_columns.row_data(index) else {
+            continue;
+        };
+        let row = row.max(0) as usize;
+        let col = col.max(0) as usize;
+        if row >= rows || col >= columns {
+            continue;
+        }
+
+        let flags = cell_flags.row_data(index).unwrap_or_default();
+        let width_cols = if flags & CONSOLE_CELL_FLAG_WIDE != 0 { 2 } else { 1 };
+        let width_cols = width_cols.min(columns.saturating_sub(col).max(1));
+        let foreground = cell_foregrounds.row_data(index).unwrap_or(fallback_foreground);
+        let cell_background = cell_backgrounds.row_data(index).unwrap_or(background);
+        commands.push(ConsoleViewStructuredCommand::FillRect {
+            x: col as f32 * cell_width,
+            y: row as f32 * cell_height,
+            width: width_cols as f32 * cell_width,
+            height: cell_height,
+            color: cell_background,
+        });
+
+        if flags & CONSOLE_CELL_FLAG_HIDDEN == 0 && !text.is_empty() {
+            commands.push(ConsoleViewStructuredCommand::DrawCellText {
+                col,
+                row,
+                text,
+                color: foreground,
+            });
+            if flags & CONSOLE_CELL_FLAG_UNDERLINE != 0 {
+                commands.push(ConsoleViewStructuredCommand::DrawDecoration {
+                    col,
+                    row,
+                    cols: width_cols,
+                    color: foreground,
+                    underline: true,
+                });
+            }
+            if flags & CONSOLE_CELL_FLAG_STRIKEOUT != 0 {
+                commands.push(ConsoleViewStructuredCommand::DrawDecoration {
+                    col,
+                    row,
+                    cols: width_cols,
+                    color: foreground,
+                    underline: false,
+                });
+            }
+        }
+    }
+
+    if item.cursor_visible()
+        && item.cursor_row() >= 0
+        && item.cursor_column() >= 0
+        && (item.cursor_row() as usize) < rows
+        && (item.cursor_column() as usize) < columns
+    {
+        commands.push(ConsoleViewStructuredCommand::DrawCursor {
+            row: item.cursor_row() as usize,
+            col: item.cursor_column() as usize,
+            width_cols: if item.cursor_wide() { 2 } else { 1 },
+            color: cursor_color,
+            shape: item.cursor_shape() & 0x03,
+        });
+    }
+
+    Some(commands)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn console_view_mvp_commands(
+    columns: usize,
+    rows: usize,
+    cell_width: f32,
+    cell_height: f32,
+    background: Color,
+    foreground: Color,
+    selection_background: Color,
+    cursor_color: Color,
+    has_focus: bool,
+    text: SharedString,
+    key_event_count: i32,
+    wheel_event_count: i32,
+) -> Vec<ConsoleViewMvpCommand> {
+    let mut commands = Vec::new();
+    commands.push(ConsoleViewMvpCommand::FillRect {
+        x: 0.,
+        y: 0.,
+        width: columns as f32 * cell_width,
+        height: rows as f32 * cell_height,
+        color: background,
+    });
+
+    let scroll_offset = wheel_event_count.max(0) as usize;
+    let line_capacity = columns.max(1);
+    let mut logical_lines = Vec::new();
+    let source = text.as_str();
+    if source.is_empty() {
+        logical_lines.push(SharedString::from("PowerShell MVP: click here and type a command"));
+    } else {
+        for raw_line in source.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            let mut current = String::new();
+            for ch in raw_line.chars() {
+                if ch == '\t' {
+                    current.push_str("    ");
+                } else if !ch.is_control() || ch == '\u{8}' {
+                    current.push(ch);
+                }
+                if current.chars().count() >= line_capacity {
+                    logical_lines.push(SharedString::from(core::mem::take(&mut current)));
+                }
+            }
+            logical_lines.push(SharedString::from(current));
+        }
+    }
+
+    let selection_start = columns.min(4);
+    let selection_end = columns.min(18);
+    if rows > 3 && selection_end > selection_start {
+        commands.push(ConsoleViewMvpCommand::FillRect {
+            x: selection_start as f32 * cell_width,
+            y: 2. * cell_height,
+            width: (selection_end - selection_start) as f32 * cell_width,
+            height: cell_height,
+            color: selection_background,
+        });
+    }
+
+    let visible_start = logical_lines.len().saturating_sub(rows + scroll_offset);
+    let visible_end = (visible_start + rows).min(logical_lines.len());
+    for (row, line) in logical_lines[visible_start..visible_end].iter().enumerate() {
+        commands.push(ConsoleViewMvpCommand::DrawTextLine {
+            row,
+            text: line.clone(),
+            color: foreground,
+        });
+    }
+
+    let last_line_len =
+        logical_lines.last().map(|line| line.as_str().chars().count()).unwrap_or_default();
+    let cursor_col = last_line_len.min(columns.saturating_sub(1));
+    let cursor_row =
+        visible_end.saturating_sub(visible_start).saturating_sub(1).min(rows.saturating_sub(1));
+    commands.push(ConsoleViewMvpCommand::DrawCursor {
+        col: cursor_col,
+        row: cursor_row,
+        color: if has_focus && key_event_count >= 0 {
+            cursor_color
+        } else {
+            Color::from_argb_u8(255, 98, 110, 126)
+        },
+    });
+
+    commands
+}
+
+fn draw_console_view_rect<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+) {
+    let mut canvas = renderer.canvas.borrow_mut();
+    let mut path = femtovg::Path::new();
+    path.rect(x, y, width, height);
+    canvas.fill_path(&path, &femtovg::Paint::color(to_femtovg_color(&color)));
+}
+
+fn draw_console_view_rect_logical<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+) {
+    let scale = renderer.scale_factor.get();
+    draw_console_view_rect(renderer, x * scale, y * scale, width * scale, height * scale, color);
+}
+
+fn draw_console_view_text_cell<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    item: Pin<&items::ConsoleView>,
+    item_rc: &ItemRc,
+    size: LogicalSize,
+    col: usize,
+    row: usize,
+    text: SharedString,
+    color: Color,
+) {
+    let cell_height = item.cell_height().get().max(1.);
+    renderer.save_state();
+    renderer.translate(LogicalVector::new(
+        col as f32 * item.cell_width().get(),
+        row as f32 * cell_height,
+    ));
+    let font_request = console_view_font_request(item, item_rc);
+    let baseline = console_view_text_baseline(renderer, &font_request, cell_height);
+    let console_text = ConsoleViewText {
+        text,
+        color: Brush::from(color),
+        font_request: font_request.clone(),
+    };
+    sharedparley::draw_text_with_line_height_and_baseline(
+        renderer,
+        std::pin::pin!(console_text),
+        Some(item_rc),
+        LogicalSize::from_lengths(
+            LogicalLength::new(size.width.max(1.)),
+            LogicalLength::new(cell_height.max(1.)),
+        ),
+        None,
+        LogicalLength::new(cell_height.max(1.)),
+        LogicalLength::new(baseline),
+    );
+    renderer.restore_state();
+}
+
+fn console_view_text_vertical_inset(cell_height: f32, font_size: f32) -> (f32, f32) {
+    let _ = font_size;
+    (cell_height.max(1.), 0.)
+}
+
+fn console_view_text_baseline<R: femtovg::Renderer + TextureImporter>(
+    renderer: &GLItemRenderer<'_, R>,
+    font_request: &FontRequest,
+    cell_height: f32,
+) -> f32 {
+    let cell_height = cell_height.max(1.);
+    let metrics = {
+        let mut font_ctx = renderer.window().context().font_context().borrow_mut();
+        sharedparley::font_metrics(&mut font_ctx, font_request.clone())
+    };
+
+    let baseline = if metrics.ascent > 0. || metrics.descent < 0. {
+        cell_height + metrics.descent.floor()
+    } else {
+        cell_height
+    };
+
+    baseline.floor().clamp(1., cell_height.floor().max(1.))
+}
+
+fn draw_console_view_text_rect<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    font_request: FontRequest,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    text: SharedString,
+    color: Color,
+    terminal_glyph_metadata: Option<&TerminalGlyphMetadata>,
+    glyph_run_observation: Option<&mut ConsoleViewGlyphRunObservation>,
+) {
+    let text_len = text.chars().count();
+    let font_size = font_request.pixel_size.unwrap_or_default().get().max(1.);
+    if !EASY_AGENT_CONSOLE_VIEW_FONT_DIAG_FIRED.swap(true, Ordering::AcqRel)
+        && std::env::var_os("EASY_AGENT_CONSOLE_VIEW_FONT_DIAG").is_some()
+    {
+        let diag = {
+            let mut font_ctx = renderer.window().context().font_context().borrow_mut();
+            sharedparley::font_selection_diagnostics(&mut font_ctx, font_request.clone())
+        };
+        eprintln!(
+            "easy-agent ConsoleView font diag: request_family={:?} font_size={} selected={:?}",
+            font_request.family.as_ref().map(|family| family.to_string()),
+            font_size,
+            diag
+        );
+    }
+    let (text_height, vertical_inset) = console_view_text_vertical_inset(height, font_size);
+    let fixed_cell_advance = if text_len > 1
+        && terminal_glyph_metadata.map(|metadata| metadata.fallback == 0).unwrap_or(false)
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii() && !ch.is_ascii_control() && !ch.is_whitespace())
+    {
+        Some((width / text_len as f32).max(1.))
+    } else {
+        None
+    };
+    renderer.save_state();
+    renderer.translate(LogicalVector::new(x, y + vertical_inset));
+    let baseline = console_view_text_baseline(renderer, &font_request, height);
+    let console_text = ConsoleViewText {
+        text,
+        color: Brush::from(color),
+        font_request: font_request.clone(),
+    };
+    let draw_text = |renderer: &mut GLItemRenderer<'_, R>| {
+        sharedparley::draw_text_with_font_request_line_height_and_baseline(
+            renderer,
+            std::pin::pin!(console_text),
+            font_request.clone(),
+            LogicalSize::from_lengths(
+                LogicalLength::new(width.max(1.)),
+                LogicalLength::new(text_height.max(1.)),
+            ),
+            LogicalLength::new(height.max(1.)),
+            LogicalLength::new(baseline),
+        );
+    };
+    if let Some(cell_advance) = fixed_cell_advance {
+        CONSOLE_VIEW_FIXED_CELL_ADVANCE.with(|slot| {
+            let previous = slot.replace(Some(cell_advance * renderer.scale_factor.get()));
+            draw_text(renderer);
+            slot.set(previous);
+        });
+    } else {
+        draw_text(renderer);
+    }
+    renderer.restore_state();
+    if let Some(observation) = glyph_run_observation {
+        observation.draw_count += 1;
+        observation.glyph_count += (text_len as i32).max(1);
+        if let Some(cell_advance) = fixed_cell_advance {
+            observation.fixed_cell_advance_enabled = true;
+            if observation.fixed_cell_advance <= 0. {
+                observation.fixed_cell_advance = cell_advance;
+            }
+        }
+        if observation.glyph_cell_height <= 0. {
+            observation.glyph_baseline_y = y + vertical_inset + baseline;
+            observation.glyph_cell_y = y;
+            observation.glyph_cell_height = height;
+        }
+        observation.glyph_last_cell_y = y;
+        if let Some(metadata) = terminal_glyph_metadata {
+            observation.metadata_consumed |=
+                !metadata.id.is_empty() && metadata.id.as_str() != "0" && metadata.fallback >= 0;
+        }
+    }
+}
+
+fn draw_console_view_line<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    color: Color,
+) {
+    let mut canvas = renderer.canvas.borrow_mut();
+    let mut path = femtovg::Path::new();
+    path.move_to(x, y);
+    path.line_to(x + width, y);
+    canvas.stroke_path(
+        &path,
+        &femtovg::Paint::color(to_femtovg_color(&color))
+            .with_line_width((renderer.scale_factor.get() / 2.).max(1.)),
+    );
+}
+
+fn draw_console_view_line_logical<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    color: Color,
+) {
+    let scale = renderer.scale_factor.get();
+    draw_console_view_line(renderer, x * scale, y * scale, width * scale, color);
+}
+
+fn draw_console_view_cursor_rect<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    shape: i32,
+    color: Color,
+) {
+    if shape == 3 {
+        return;
+    }
+    let mut canvas = renderer.canvas.borrow_mut();
+    let mut path = femtovg::Path::new();
+    let cursor_x = x.floor() + 0.5;
+    let cursor_y = y.floor() + 0.5;
+    let cursor_width = (width.floor() - 1.).max(1.);
+    let cursor_height = (height.floor() - 1.).max(1.);
+    match shape {
+        0 => path.rect(x.floor(), y.floor(), width.max(1.), height.max(1.)),
+        1 => path.rect(x.floor(), (y + height - 2.).floor(), width.max(1.), 1.),
+        2 => path.rect(x.floor(), y.floor(), 1., height.max(1.)),
+        _ => {
+            path.rect(cursor_x, cursor_y, cursor_width, cursor_height);
+        }
+    }
+    canvas.fill_path(&path, &femtovg::Paint::color(to_femtovg_color(&color)));
+}
+
+fn draw_console_view_cursor_rect_logical<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    shape: i32,
+    color: Color,
+) {
+    let scale = renderer.scale_factor.get();
+    draw_console_view_cursor_rect(
+        renderer,
+        x * scale,
+        y * scale,
+        width * scale,
+        height * scale,
+        shape,
+        color,
+    );
+}
+
+fn draw_console_view_batches<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    item_rc: &ItemRc,
+    font_request: FontRequest,
+    _geometry: PhysicalRect,
+    commands: Vec<ConsoleViewBatchCommand>,
+) -> ConsoleViewGlyphRunObservation {
+    let before_font_cache = font_cache::FONT_CACHE.with(|cache| cache.borrow().stats());
+    let before_atlas = renderer.canvas.borrow().glyph_atlas_stats();
+    let mut glyph_run_observation = ConsoleViewGlyphRunObservation::default();
+    for command in commands {
+        match &command {
+            ConsoleViewBatchCommand::FillSelection { y, height, .. } => {
+                if glyph_run_observation.selection_cell_height <= 0. {
+                    glyph_run_observation.selection_cell_y = *y;
+                    glyph_run_observation.selection_cell_height = *height;
+                }
+                glyph_run_observation.selection_last_cell_y = *y;
+            }
+            ConsoleViewBatchCommand::DrawCursor { y, height, .. } => {
+                if glyph_run_observation.cursor_cell_height <= 0. {
+                    glyph_run_observation.cursor_cell_y = *y;
+                    glyph_run_observation.cursor_cell_height = *height;
+                }
+                glyph_run_observation.cursor_last_cell_y = *y;
+            }
+            _ => {}
+        }
+        draw_console_view_batch_command(
+            renderer,
+            item_rc,
+            font_request.clone(),
+            command,
+            &mut glyph_run_observation,
+        );
+    }
+    let after_atlas = renderer.canvas.borrow().glyph_atlas_stats();
+    let after_font_cache = font_cache::FONT_CACHE.with(|cache| cache.borrow().stats());
+    glyph_run_observation.atlas_texture_count = after_atlas.texture_count as i32;
+    glyph_run_observation.atlas_rendered_glyph_count = after_atlas.rendered_glyph_count as i32;
+    glyph_run_observation.atlas_upload_count = after_atlas.upload_count as i32;
+    glyph_run_observation.atlas_texture_alloc_count = after_atlas.texture_alloc_count as i32;
+    glyph_run_observation.atlas_generation = after_atlas.generation as i32;
+    glyph_run_observation.atlas_rebuild_count = after_atlas.clear_count as i32;
+    glyph_run_observation.atlas_instance_present = after_atlas.texture_count > 0
+        || after_atlas.rendered_glyph_count > 0
+        || after_atlas.upload_count > before_atlas.upload_count
+        || after_atlas.texture_alloc_count > before_atlas.texture_alloc_count;
+    glyph_run_observation.font_cache_lookup_delta =
+        after_font_cache.lookup_count.saturating_sub(before_font_cache.lookup_count) as i32;
+    glyph_run_observation.font_cache_insert_delta =
+        after_font_cache.insert_count.saturating_sub(before_font_cache.insert_count) as i32;
+    glyph_run_observation.font_cache_font_count = after_font_cache.cached_font_count as i32;
+    glyph_run_observation.text_context_observed = after_font_cache.text_context_observed;
+    glyph_run_observation
+}
+
+fn console_view_terminal_glyph_metadata_count(commands: &[ConsoleViewBatchCommand]) -> i32 {
+    commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                ConsoleViewBatchCommand::DrawText {
+                    terminal_glyph_id,
+                    terminal_glyph_fallback,
+                    ..
+                } if !terminal_glyph_id.is_empty()
+                    && terminal_glyph_id.as_str() != "0"
+                    && *terminal_glyph_fallback >= 0
+            )
+        })
+        .count() as i32
+}
+
+fn draw_console_view_batch_command<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    _item_rc: &ItemRc,
+    font_request: FontRequest,
+    command: ConsoleViewBatchCommand,
+    glyph_run_observation: &mut ConsoleViewGlyphRunObservation,
+) {
+    match command {
+        ConsoleViewBatchCommand::FillRect { x, y, width, height, color } => {
+            draw_console_view_rect_logical(renderer, x, y, width, height, color);
+        }
+        ConsoleViewBatchCommand::FillSelection { x, y, width, height, color } => {
+            draw_console_view_rect_logical(renderer, x, y, width, height, color);
+        }
+        ConsoleViewBatchCommand::DrawText {
+            x,
+            y,
+            width,
+            height,
+            text,
+            color,
+            terminal_glyph_id,
+            terminal_glyph_fallback,
+        } => {
+            let terminal_glyph_metadata =
+                TerminalGlyphMetadata { id: terminal_glyph_id, fallback: terminal_glyph_fallback };
+            draw_console_view_text_rect(
+                renderer,
+                font_request,
+                x,
+                y,
+                width,
+                height,
+                text,
+                color,
+                Some(&terminal_glyph_metadata),
+                Some(glyph_run_observation),
+            );
+        }
+        ConsoleViewBatchCommand::DrawLine { x, y, width, color } => {
+            draw_console_view_line_logical(renderer, x, y, width, color);
+        }
+        ConsoleViewBatchCommand::DrawCursor { x, y, width, height, color, shape } => {
+            draw_console_view_cursor_rect_logical(renderer, x, y, width, height, shape, color);
+        }
+        ConsoleViewBatchCommand::ScrollViewport => {}
+    }
+}
+
+fn draw_console_view_cursor<R: femtovg::Renderer + TextureImporter>(
+    renderer: &mut GLItemRenderer<'_, R>,
+    col: usize,
+    row: usize,
+    width_cols: usize,
+    shape: i32,
+    cell_width: f32,
+    cell_height: f32,
+    color: Color,
+) {
+    if shape == 3 {
+        return;
+    }
+    let mut canvas = renderer.canvas.borrow_mut();
+    let mut path = femtovg::Path::new();
+    let x = col as f32 * cell_width;
+    let y = row as f32 * cell_height;
+    let width = width_cols as f32 * cell_width;
+    let cursor_x = x.floor() + 0.5;
+    let cursor_y = y.floor() + 0.5;
+    let cursor_width = (width.floor() - 1.).max(1.);
+    let cursor_height = (cell_height.floor() - 1.).max(1.);
+    match shape {
+        0 => path.rect(x.floor(), y.floor(), width.max(1.), cell_height.max(1.)),
+        1 => path.rect(x.floor(), (y + cell_height - 2.).floor(), width.max(1.), 1.),
+        2 => path.rect(x.floor(), y.floor(), 1., cell_height.max(1.)),
+        _ => {
+            path.rect(cursor_x, cursor_y, cursor_width, cursor_height);
+        }
+    }
+    canvas.fill_path(&path, &femtovg::Paint::color(to_femtovg_color(&color)));
+}
 
 pub use femtovg::Canvas;
 pub type CanvasRc<R> = Rc<RefCell<Canvas<R>>>;
@@ -213,7 +1092,7 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
     fn draw_rectangle(
         &mut self,
         rect: Pin<&dyn RenderRectangle>,
-        _: &ItemRc,
+        _item_rc: &ItemRc,
         size: LogicalSize,
         _cache: &CachedRenderingData,
     ) {
@@ -313,6 +1192,242 @@ impl<'a, R: femtovg::Renderer + TextureImporter> ItemRenderer for GLItemRenderer
                 maybe_border_path.as_mut().unwrap_or(&mut background_path),
                 &border_paint,
             );
+        }
+    }
+
+    fn draw_custom_gpu_item(
+        &mut self,
+        item: Pin<&items::CustomGpuItem>,
+        _: &ItemRc,
+        size: LogicalSize,
+        _: &CachedRenderingData,
+    ) {
+        let geometry = PhysicalRect::from(size * self.scale_factor);
+        if geometry.is_empty() || self.global_alpha_transparent() {
+            return;
+        }
+
+        let cell_width = (item.cell_width() * self.scale_factor).get().max(1.);
+        let cell_height = (item.cell_height() * self.scale_factor).get().max(1.);
+        let mut canvas = self.canvas.borrow_mut();
+
+        let mut background = femtovg::Path::new();
+        background.rect(0., 0., geometry.width(), geometry.height());
+        canvas.fill_path(&background, &femtovg::Paint::color(to_femtovg_color(&item.background())));
+
+        let grid_paint = femtovg::Paint::color(to_femtovg_color(&item.grid_color()))
+            .with_line_width((self.scale_factor.get() / 2.).max(1.));
+        let mut grid = femtovg::Path::new();
+
+        let mut x = 0.;
+        while x <= geometry.width() {
+            grid.move_to(x, 0.);
+            grid.line_to(x, geometry.height());
+            x += cell_width;
+        }
+
+        let mut y = 0.;
+        while y <= geometry.height() {
+            grid.move_to(0., y);
+            grid.line_to(geometry.width(), y);
+            y += cell_height;
+        }
+
+        canvas.stroke_path(&grid, &grid_paint);
+    }
+
+    fn draw_console_view(
+        &mut self,
+        item: Pin<&items::ConsoleView>,
+        item_rc: &ItemRc,
+        size: LogicalSize,
+        _: &CachedRenderingData,
+    ) {
+        if std::env::var_os("EASY_AGENT_RENDERER_BACKEND_PANIC_ON_CONSOLEVIEW").is_some()
+            && !EASY_AGENT_CONSOLE_VIEW_PANIC_FIRED.swap(true, Ordering::Relaxed)
+        {
+            panic!("easy-agent fault injection: Slint femtovg ConsoleView paint path panic");
+        }
+
+        let geometry = PhysicalRect::from(size * self.scale_factor);
+        if geometry.is_empty() || self.global_alpha_transparent() {
+            return;
+        }
+
+        let cell_width = (item.cell_width() * self.scale_factor).get().max(1.);
+        let cell_height = (item.cell_height() * self.scale_factor).get().max(1.);
+        let columns = (geometry.width() / cell_width).floor().max(1.) as i32;
+        let rows = (geometry.height() / cell_height).floor().max(1.) as i32;
+        item.columns.set(columns);
+        item.rows.set(rows);
+
+        if let Some(commands) = console_view_batch_commands(item.selection_background(), item) {
+            item.draw_command_count.set(commands.len() as i32);
+            let terminal_glyph_metadata_count =
+                console_view_terminal_glyph_metadata_count(&commands);
+            item.terminal_glyph_metadata_count.set(terminal_glyph_metadata_count);
+            item.terminal_glyph_metadata_present.set(terminal_glyph_metadata_count > 0);
+            let font_request = console_view_font_request(item, item_rc);
+            let glyph_run_observation =
+                draw_console_view_batches(self, item_rc, font_request, geometry, commands);
+            item.terminal_glyph_run_draw_count.set(glyph_run_observation.draw_count);
+            item.terminal_glyph_run_glyph_count.set(glyph_run_observation.glyph_count);
+            item.terminal_glyph_run_metadata_consumed.set(glyph_run_observation.metadata_consumed);
+            item.terminal_glyph_atlas_instance_present
+                .set(glyph_run_observation.atlas_instance_present);
+            item.terminal_glyph_atlas_generation.set(glyph_run_observation.atlas_generation);
+            item.terminal_glyph_atlas_rebuild_count.set(glyph_run_observation.atlas_rebuild_count);
+            item.terminal_glyph_atlas_texture_count.set(glyph_run_observation.atlas_texture_count);
+            item.terminal_glyph_atlas_rendered_glyph_count
+                .set(glyph_run_observation.atlas_rendered_glyph_count);
+            item.terminal_glyph_atlas_upload_count.set(glyph_run_observation.atlas_upload_count);
+            item.terminal_glyph_atlas_texture_alloc_count
+                .set(glyph_run_observation.atlas_texture_alloc_count);
+            item.terminal_glyph_font_cache_lookup_delta
+                .set(glyph_run_observation.font_cache_lookup_delta);
+            item.terminal_glyph_font_cache_insert_delta
+                .set(glyph_run_observation.font_cache_insert_delta);
+            item.terminal_glyph_font_cache_font_count
+                .set(glyph_run_observation.font_cache_font_count);
+            item.terminal_glyph_text_context_observed
+                .set(glyph_run_observation.text_context_observed);
+            item.terminal_glyph_baseline_y.set(glyph_run_observation.glyph_baseline_y);
+            item.terminal_glyph_cell_y.set(glyph_run_observation.glyph_cell_y);
+            item.terminal_glyph_cell_height.set(glyph_run_observation.glyph_cell_height);
+            item.terminal_glyph_last_cell_y.set(glyph_run_observation.glyph_last_cell_y);
+            item.terminal_glyph_fixed_cell_advance_enabled
+                .set(glyph_run_observation.fixed_cell_advance_enabled);
+            item.terminal_glyph_fixed_cell_advance.set(glyph_run_observation.fixed_cell_advance);
+            item.terminal_selection_cell_y.set(glyph_run_observation.selection_cell_y);
+            item.terminal_selection_cell_height.set(glyph_run_observation.selection_cell_height);
+            item.terminal_selection_last_cell_y.set(glyph_run_observation.selection_last_cell_y);
+            item.terminal_cursor_cell_y.set(glyph_run_observation.cursor_cell_y);
+            item.terminal_cursor_cell_height.set(glyph_run_observation.cursor_cell_height);
+            item.terminal_cursor_last_cell_y.set(glyph_run_observation.cursor_last_cell_y);
+            return;
+        }
+
+        item.terminal_glyph_metadata_count.set(0);
+        item.terminal_glyph_metadata_present.set(false);
+        item.terminal_glyph_run_draw_count.set(0);
+        item.terminal_glyph_run_glyph_count.set(0);
+        item.terminal_glyph_run_metadata_consumed.set(false);
+        item.terminal_glyph_atlas_instance_present.set(false);
+        item.terminal_glyph_atlas_generation.set(0);
+        item.terminal_glyph_atlas_rebuild_count.set(0);
+        item.terminal_glyph_atlas_texture_count.set(0);
+        item.terminal_glyph_atlas_rendered_glyph_count.set(0);
+        item.terminal_glyph_atlas_upload_count.set(0);
+        item.terminal_glyph_atlas_texture_alloc_count.set(0);
+        item.terminal_glyph_font_cache_lookup_delta.set(0);
+        item.terminal_glyph_font_cache_insert_delta.set(0);
+        item.terminal_glyph_font_cache_font_count.set(0);
+        item.terminal_glyph_text_context_observed.set(false);
+        item.terminal_glyph_baseline_y.set(0.);
+        item.terminal_glyph_cell_y.set(0.);
+        item.terminal_glyph_cell_height.set(0.);
+        item.terminal_glyph_last_cell_y.set(0.);
+        item.terminal_glyph_fixed_cell_advance_enabled.set(false);
+        item.terminal_glyph_fixed_cell_advance.set(0.);
+        item.terminal_selection_cell_y.set(0.);
+        item.terminal_selection_cell_height.set(0.);
+        item.terminal_selection_last_cell_y.set(0.);
+        item.terminal_cursor_cell_y.set(0.);
+        item.terminal_cursor_cell_height.set(0.);
+        item.terminal_cursor_last_cell_y.set(0.);
+
+        if let Some(commands) = console_view_structured_commands(
+            columns as usize,
+            rows as usize,
+            cell_width,
+            cell_height,
+            item.background(),
+            item.foreground(),
+            item.cursor_color(),
+            item,
+        ) {
+            item.draw_command_count.set(commands.len() as i32);
+            for command in commands {
+                match command {
+                    ConsoleViewStructuredCommand::FillRect { x, y, width, height, color } => {
+                        draw_console_view_rect(self, x, y, width, height, color);
+                    }
+                    ConsoleViewStructuredCommand::DrawCellText { col, row, text, color } => {
+                        draw_console_view_text_cell(
+                            self, item, item_rc, size, col, row, text, color,
+                        );
+                    }
+                    ConsoleViewStructuredCommand::DrawDecoration {
+                        col,
+                        row,
+                        cols,
+                        color,
+                        underline,
+                    } => {
+                        let y = if underline {
+                            (row as f32 + 0.86) * cell_height
+                        } else {
+                            (row as f32 + 0.58) * cell_height
+                        };
+                        draw_console_view_line(
+                            self,
+                            col as f32 * cell_width,
+                            y,
+                            cols as f32 * cell_width,
+                            color,
+                        );
+                    }
+                    ConsoleViewStructuredCommand::DrawCursor {
+                        col,
+                        row,
+                        width_cols,
+                        color,
+                        shape,
+                    } => {
+                        draw_console_view_cursor(
+                            self,
+                            col,
+                            row,
+                            width_cols,
+                            shape,
+                            cell_width,
+                            cell_height,
+                            color,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        let commands = console_view_mvp_commands(
+            columns as usize,
+            rows as usize,
+            cell_width,
+            cell_height,
+            item.background(),
+            item.foreground(),
+            item.selection_background(),
+            item.cursor_color(),
+            item.has_focus(),
+            item.text(),
+            item.key_event_count(),
+            item.wheel_event_count(),
+        );
+        item.draw_command_count.set(commands.len() as i32);
+
+        for command in commands {
+            match command {
+                ConsoleViewMvpCommand::FillRect { x, y, width, height, color } => {
+                    draw_console_view_rect(self, x, y, width, height, color);
+                }
+                ConsoleViewMvpCommand::DrawTextLine { row, text, color } => {
+                    draw_console_view_text_cell(self, item, item_rc, size, 0, row, text, color);
+                }
+                ConsoleViewMvpCommand::DrawCursor { col, row, color } => {
+                    draw_console_view_cursor(self, col, row, 1, 0, cell_width, cell_height, color);
+                }
+            }
         }
     }
 
@@ -985,11 +2100,25 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GlyphRenderer for GLItemRendere
         glyphs_it: &mut dyn Iterator<Item = parley::layout::Glyph>,
     ) {
         let font_id = font_cache::FONT_CACHE.with(|cache| cache.borrow_mut().font(font));
-
-        let glyphs_it = glyphs_it.map(|glyph| femtovg::PositionedGlyph {
-            x: glyph.x,
-            y: glyph.y + y_offset.get(),
-            glyph_id: glyph.id as u16,
+        let fixed_cell_advance = CONSOLE_VIEW_FIXED_CELL_ADVANCE.with(|slot| slot.get());
+        if fixed_cell_advance.is_some()
+            && !EASY_AGENT_CONSOLE_VIEW_FINAL_FONT_DATA_DIAG_FIRED.swap(true, Ordering::AcqRel)
+            && std::env::var_os("EASY_AGENT_CONSOLE_VIEW_FINAL_FONT_DATA_DIAG").is_some()
+        {
+            let data = font.data.as_ref();
+            eprintln!(
+                "easy-agent ConsoleView final font data diag: index={} len={} fnv1a64={:016x}",
+                font.index,
+                data.len(),
+                fnv1a64(data)
+            );
+        }
+        let glyphs_it = glyphs_it.enumerate().map(move |(index, glyph)| {
+            femtovg::PositionedGlyph {
+                x: fixed_cell_advance.map(|advance| index as f32 * advance).unwrap_or(glyph.x),
+                y: glyph.y + y_offset.get(),
+                glyph_id: glyph.id as u16,
+            }
         });
 
         let mut canvas = self.canvas.borrow_mut();
@@ -1031,6 +2160,15 @@ impl<'a, R: femtovg::Renderer + TextureImporter> GlyphRenderer for GLItemRendere
             canvas.fill_path(&path, &paint)
         });
     }
+}
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 impl<'a, R: femtovg::Renderer + TextureImporter> GLItemRenderer<'a, R> {

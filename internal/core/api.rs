@@ -698,6 +698,21 @@ impl Window {
                     ..Default::default()
                 });
             }
+            crate::platform::WindowEvent::ImePreedit { text, preedit_selection } => {
+                self.0.process_key_input(InternalKeyEvent {
+                    event_type: KeyEventType::UpdateComposition,
+                    preedit_text: text,
+                    preedit_selection,
+                    ..Default::default()
+                });
+            }
+            crate::platform::WindowEvent::ImeCommit { text } => {
+                self.0.process_key_input(InternalKeyEvent {
+                    event_type: KeyEventType::CommitComposition,
+                    key_event: crate::input::KeyEvent { text, ..Default::default() },
+                    ..Default::default()
+                });
+            }
             crate::platform::WindowEvent::ScaleFactorChanged { scale_factor } => {
                 self.0.set_scale_factor(scale_factor);
             }

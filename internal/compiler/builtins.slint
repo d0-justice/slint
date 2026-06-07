@@ -358,6 +358,112 @@ export component BoxShadow inherits Empty {
     //-is_internal
 }
 
+export component CustomGpuItem inherits Empty {
+    in property <color> grid-color: #00ff88;
+    in property <color> background: #101018;
+    in property <length> cell-width: 12px;
+    in property <length> cell-height: 18px;
+    out property <bool> has-focus;
+    out property <int> pointer-event-count;
+    out property <int> key-event-count;
+    //-default_size_binding:expands_to_parent_geometry
+    //-accepts_focus
+}
+
+export component ConsoleView inherits Empty {
+    in property <string> text;
+    in property <bool> structured-mode;
+    in property <[string]> cell-texts;
+    in property <[int]> cell-rows;
+    in property <[int]> cell-columns;
+    in property <[color]> cell-foregrounds;
+    in property <[color]> cell-backgrounds;
+    in property <[int]> cell-flags;
+    in property <[int]> batch-kinds;
+    in property <[float]> batch-xs;
+    in property <[float]> batch-ys;
+    in property <[float]> batch-widths;
+    in property <[float]> batch-heights;
+    in property <[float]> batch-src-xs;
+    in property <[float]> batch-src-ys;
+    in property <[float]> batch-src-widths;
+    in property <[float]> batch-src-heights;
+    in property <[color]> batch-colors;
+    in property <[string]> batch-texts;
+    in property <[string]> batch-glyph-ids;
+    in property <[int]> batch-glyph-fallbacks;
+    in property <[int]> batch-rows;
+    in property <[int]> batch-columns;
+    in property <[int]> batch-flags;
+    in property <int> snapshot-rows;
+    in property <int> snapshot-columns;
+    in property <int> cursor-row: -1;
+    in property <int> cursor-column: -1;
+    in property <bool> cursor-visible;
+    in property <int> cursor-shape;
+    in property <bool> cursor-wide;
+    out property <string> ime-preedit-text;
+    out property <int> ime-preedit-selection-start: -1;
+    out property <int> ime-preedit-selection-end: -1;
+    out property <float> ime-cursor-rect-x;
+    out property <float> ime-cursor-rect-y;
+    out property <float> ime-cursor-rect-width;
+    out property <float> ime-cursor-rect-height;
+    out property <int> ime-update-count;
+    out property <int> ime-commit-count;
+    in property <color> background: #0b0f14;
+    in property <color> foreground: #d6e2f0;
+    in property <color> selection-background: #284f7a;
+    in property <color> cursor-color: #f7d774;
+    in property <length> cell-width: 10px;
+    in property <length> cell-height: 18px;
+    in property <string> font-family;
+    in property <length> font-size;
+    out property <bool> has-focus;
+    out property <int> pointer-event-count;
+    out property <int> wheel-event-count;
+    out property <int> key-event-count;
+    out property <int> draw-command-count;
+    out property <int> terminal-glyph-metadata-count;
+    out property <bool> terminal-glyph-metadata-present;
+    out property <int> terminal-glyph-run-draw-count;
+    out property <int> terminal-glyph-run-glyph-count;
+    out property <bool> terminal-glyph-run-metadata-consumed;
+    out property <bool> terminal-glyph-atlas-instance-present;
+    out property <int> terminal-glyph-atlas-generation;
+    out property <int> terminal-glyph-atlas-rebuild-count;
+    out property <int> terminal-glyph-atlas-texture-count;
+    out property <int> terminal-glyph-atlas-rendered-glyph-count;
+    out property <int> terminal-glyph-atlas-upload-count;
+    out property <int> terminal-glyph-atlas-texture-alloc-count;
+    out property <int> terminal-glyph-font-cache-lookup-delta;
+    out property <int> terminal-glyph-font-cache-insert-delta;
+    out property <int> terminal-glyph-font-cache-font-count;
+    out property <bool> terminal-glyph-text-context-observed;
+    out property <float> terminal-glyph-baseline-y;
+    out property <float> terminal-glyph-cell-y;
+    out property <float> terminal-glyph-cell-height;
+    out property <float> terminal-glyph-last-cell-y;
+    out property <bool> terminal-glyph-fixed-cell-advance-enabled;
+    out property <float> terminal-glyph-fixed-cell-advance;
+    out property <float> terminal-selection-cell-y;
+    out property <float> terminal-selection-cell-height;
+    out property <float> terminal-selection-last-cell-y;
+    out property <float> terminal-cursor-cell-y;
+    out property <float> terminal-cursor-cell-height;
+    out property <float> terminal-cursor-last-cell-y;
+    out property <int> damage-generation;
+    out property <int> rows;
+    out property <int> columns;
+    callback input(text: string);
+    callback ime-preedit(text: string, selection-start: int, selection-end: int);
+    callback ime-commit(text: string);
+    callback pointer-event(x: float, y: float, kind: int, button: int);
+    callback wheel-event(x: float, y: float, delta-x: float, delta-y: float);
+    //-default_size_binding:expands_to_parent_geometry
+    //-accepts_focus
+}
+
 export component TextInput {
     in-out property <string> text;
     in property <string> font-family;
